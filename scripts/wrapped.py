@@ -471,30 +471,30 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     if total_tokens >= 100_000_000:
         badges.append({"name": "Token Titan", "icon": "✦", "tone": "violet"})
     if after_hours_pct >= 40:
-        badges.append({"name": "Midnight Architect", "icon": "☾", "tone": "violet"})
+        badges.append({"name": "Midnight Architect", "icon": "☾", "tone": "indigo"})
     if weekend_pct >= 35 and active_days >= 4:
         badges.append({"name": "Weekend Builder", "icon": "⚡", "tone": "amber"})
     if subagents_total >= 20 or (subagents_total >= 10 and subagents_total / max(total_sessions, 1) >= 0.25):
-        badges.append({"name": "Swarm Commander", "icon": "◈", "tone": "violet"})
+        badges.append({"name": "Swarm Commander", "icon": "◈", "tone": "fuchsia"})
     if edit_calls >= 100 and edit_ratio >= 0.22:
-        badges.append({"name": "Velocity Shipper", "icon": "▲", "tone": "cyan"})
+        badges.append({"name": "Velocity Shipper", "icon": "▲", "tone": "lime"})
     if browser_calls >= 50:
-        badges.append({"name": "Browser Whisperer", "icon": "◎", "tone": "cyan"})
+        badges.append({"name": "Browser Whisperer", "icon": "◎", "tone": "sky"})
     if total_tokens >= 10_000_000 and cache_hit_pct >= 85:
         badges.append({"name": "Cache Master", "icon": "∞", "tone": "emerald"})
     if total_thinking >= 1000:
-        badges.append({"name": "Deep Thinker", "icon": "◉", "tone": "violet"})
+        badges.append({"name": "Deep Thinker", "icon": "◉", "tone": "purple"})
     if cli_n > 0 and desk_n > 0 and min(cli_pct, desk_pct) >= 20:
-        badges.append({"name": "Dual-Surface", "icon": "⇄", "tone": "cyan"})
+        badges.append({"name": "Dual-Surface", "icon": "⇄", "tone": "teal"})
     if media_turns >= 50:
-        badges.append({"name": "Visual Thinker", "icon": "◩", "tone": "emerald"})
+        badges.append({"name": "Visual Thinker", "icon": "◩", "tone": "orange"})
     if polite_prompts >= 50 or (total_prompts >= 40 and polite_prompts / max(total_prompts, 1) >= 0.15):
-        badges.append({"name": "Polite Pilot", "icon": "♡", "tone": "amber"})
+        badges.append({"name": "Polite Pilot", "icon": "♡", "tone": "rose"})
     avg_prompt_chars = round(total_prompt_chars / max(total_prompts, 1)) if total_prompts > 0 else 0
     if total_prompts >= 50 and avg_prompt_chars >= 300:
-        badges.append({"name": "Spec Writer", "icon": "¶", "tone": "cyan"})
+        badges.append({"name": "Spec Writer", "icon": "¶", "tone": "blue"})
     if len(lang_counts) >= 4:
-        badges.append({"name": "Polyglot", "icon": "❖", "tone": "violet"})
+        badges.append({"name": "Polyglot", "icon": "❖", "tone": "pink"})
 
     if not badges:
         badges.append({"name": "First Orbit", "icon": "✦", "tone": "cyan"})
@@ -801,18 +801,14 @@ def render_html(data: dict[str, Any]) -> str:
     title_year = "All-Time" if data["all_time"] else str(data["year"])
     surface_badge = html.escape(data["surface_badge"])
 
-    # Render earned badges cleanly (show up to 10 badges across 2 rows; overflow to +N more)
+    # Render ALL earned badges cleanly with distinct colors (no "+N more" truncation)
     earned = data.get("badges") or []
-    visible_badges = earned[:9] if len(earned) > 10 else earned
     badge_chips: list[str] = []
-    for b in visible_badges:
+    for b in earned:
         tone = html.escape(b.get("tone", "cyan"))
         icon = html.escape(b.get("icon", "✦"))
         name = html.escape(b.get("name", ""))
         badge_chips.append(f'<span class="badge badge-{tone}"><span class="badge-ico">{icon}</span>{name}</span>')
-    if len(earned) > len(visible_badges):
-        extra = len(earned) - len(visible_badges)
-        badge_chips.append(f'<span class="badge badge-muted">+{extra} more</span>')
     badges_html = "".join(badge_chips)
 
     top_langs = data.get("top_languages") or []
@@ -1013,12 +1009,12 @@ def render_html(data: dict[str, Any]) -> str:
   .hero {{
     display: flex;
     align-items: center;
-    padding: 0 42px;
-    gap: 34px;
+    padding: 0 34px;
+    gap: 28px;
   }}
   .logo-wrap {{
-    flex: 0 0 124px;
-    height: 124px;
+    flex: 0 0 110px;
+    height: 110px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1026,11 +1022,11 @@ def render_html(data: dict[str, Any]) -> str:
   .hero-text {{
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
     min-width: 0;
   }}
   .hero-title {{
-    font-size: 52px;
+    font-size: 48px;
     font-weight: 800;
     letter-spacing: -0.03em;
     line-height: 1.04;
@@ -1071,51 +1067,41 @@ def render_html(data: dict[str, Any]) -> str:
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
-    margin-top: 4px;
+    gap: 6px;
+    margin-top: 2px;
   }}
   .badge {{
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 6px 13px;
+    gap: 5px;
+    padding: 4.5px 10px;
     border-radius: 999px;
-    font-size: 13.5px;
+    font-size: 12px;
     font-weight: 600;
     letter-spacing: 0.01em;
     border: 1px solid rgba(255, 255, 255, 0.10);
     background: rgba(255, 255, 255, 0.05);
     color: #E2E8F0;
+    white-space: nowrap;
   }}
   .badge-ico {{
-    font-size: 13px;
+    font-size: 11.5px;
     opacity: 0.9;
   }}
-  .badge-cyan {{
-    background: rgba(34, 211, 238, 0.11);
-    border-color: rgba(34, 211, 238, 0.28);
-    color: #A5F3FC;
-  }}
-  .badge-violet {{
-    background: rgba(167, 139, 250, 0.12);
-    border-color: rgba(167, 139, 250, 0.28);
-    color: #DDD6FE;
-  }}
-  .badge-amber {{
-    background: rgba(251, 191, 36, 0.11);
-    border-color: rgba(251, 191, 36, 0.28);
-    color: #FDE68A;
-  }}
-  .badge-emerald {{
-    background: rgba(52, 211, 153, 0.11);
-    border-color: rgba(52, 211, 153, 0.28);
-    color: #A7F3D0;
-  }}
-  .badge-muted {{
-    background: rgba(148, 163, 184, 0.10);
-    border-color: rgba(148, 163, 184, 0.22);
-    color: #94A3B8;
-  }}
+  .badge-cyan {{ background: rgba(34, 211, 238, 0.11); border-color: rgba(34, 211, 238, 0.28); color: #A5F3FC; }}
+  .badge-violet {{ background: rgba(139, 92, 246, 0.13); border-color: rgba(139, 92, 246, 0.30); color: #DDD6FE; }}
+  .badge-indigo {{ background: rgba(99, 102, 241, 0.13); border-color: rgba(99, 102, 241, 0.30); color: #C7D2FE; }}
+  .badge-amber {{ background: rgba(251, 191, 36, 0.11); border-color: rgba(251, 191, 36, 0.28); color: #FDE68A; }}
+  .badge-fuchsia {{ background: rgba(217, 70, 239, 0.12); border-color: rgba(217, 70, 239, 0.28); color: #F5D0FE; }}
+  .badge-lime {{ background: rgba(132, 204, 22, 0.11); border-color: rgba(132, 204, 22, 0.28); color: #D9F99D; }}
+  .badge-sky {{ background: rgba(56, 189, 248, 0.11); border-color: rgba(56, 189, 248, 0.28); color: #BAE6FD; }}
+  .badge-emerald {{ background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.28); color: #A7F3D0; }}
+  .badge-purple {{ background: rgba(168, 85, 247, 0.13); border-color: rgba(168, 85, 247, 0.30); color: #E9D5FF; }}
+  .badge-teal {{ background: rgba(20, 184, 166, 0.11); border-color: rgba(20, 184, 166, 0.28); color: #99F6E4; }}
+  .badge-orange {{ background: rgba(249, 115, 22, 0.12); border-color: rgba(249, 115, 22, 0.30); color: #FED7AA; }}
+  .badge-rose {{ background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.30); color: #FECDD3; }}
+  .badge-blue {{ background: rgba(59, 130, 246, 0.12); border-color: rgba(59, 130, 246, 0.30); color: #BFDBFE; }}
+  .badge-pink {{ background: rgba(236, 72, 153, 0.12); border-color: rgba(236, 72, 153, 0.30); color: #FBCFE8; }}
 
   /* Active Days card */
   .days-card {{
