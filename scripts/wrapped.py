@@ -369,25 +369,26 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     after_hours_pct = round(100 * after_hours_events / total_weighted)
     weekend_pct = round(100 * weekend_events / total_weighted)
 
-    # Top skill (combine SKILL.md reads + known slash commands; fallback to top tool)
-    top_skill_label = "run_command"
-    top_skill_sub = "TOP TOOL"
-    top_skill_count = 0
+    # Top skills breakdown (top 3 skills; fallback to top 3 slash commands or top 3 tools)
+    skill_board_title = "TOP TOOLS"
+    skill_board_total = total_tool_calls
+    skill_board_unit = "calls"
+    skill_board_items: list[dict[str, Any]] = []
     if skill_counts:
-        sk, cnt = skill_counts.most_common(1)[0]
-        top_skill_label = sk
-        top_skill_sub = f"TOP SKILL • {cnt} RUNS"
-        top_skill_count = cnt
+        skill_board_title = "TOP SKILLS"
+        skill_board_total = sum(skill_counts.values())
+        skill_board_unit = "runs"
+        skill_board_items = [{"name": k, "count": v} for k, v in skill_counts.most_common(3)]
     elif slash_counts:
-        sc, cnt = slash_counts.most_common(1)[0]
-        top_skill_label = sc
-        top_skill_sub = f"TOP COMMAND • {cnt} RUNS"
-        top_skill_count = cnt
+        skill_board_title = "TOP COMMANDS"
+        skill_board_total = sum(slash_counts.values())
+        skill_board_unit = "runs"
+        skill_board_items = [{"name": k, "count": v} for k, v in slash_counts.most_common(3)]
     elif tool_counts:
-        tk, cnt = tool_counts.most_common(1)[0]
-        top_skill_label = tk
-        top_skill_sub = f"TOP TOOL • {cnt:,} CALLS"
-        top_skill_count = cnt
+        skill_board_title = "TOP TOOLS"
+        skill_board_total = total_tool_calls
+        skill_board_unit = "calls"
+        skill_board_items = [{"name": k, "count": v} for k, v in tool_counts.most_common(3)]
 
     # Deterministic Unlockable Badges (anyone earns every badge whose criteria they meet)
     cmd_calls = tool_counts["run_command"]
@@ -506,9 +507,10 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         "peak_hour": peak_hour,
         "after_hours_pct": after_hours_pct,
         "weekend_pct": weekend_pct,
-        "top_skill_label": top_skill_label,
-        "top_skill_sub": top_skill_sub,
-        "top_skill_count": top_skill_count,
+        "skill_board_title": skill_board_title,
+        "skill_board_total": skill_board_total,
+        "skill_board_unit": skill_board_unit,
+        "skill_board_items": skill_board_items,
         "daily_events": dict(daily_events),
         "hourly_events": {str(h): hourly_events[h] for h in range(24)},
         "top_tools": tool_counts.most_common(5),
@@ -523,6 +525,8 @@ def format_model_name(raw: str) -> str:
     if s.startswith("models/"):
         s = s[len("models/"):]
     s = re.sub(r"-tiered-", "-", s, flags=re.IGNORECASE)
+    # Join hyphenated major-minor versions like 5-5 -> 5.5 or 3-7 -> 3.7
+    s = re.sub(r"(?<![0-9])(\d)-(\d)(?![0-9])", r"\1.\2", s)
     parts = [p for p in re.split(r"[-_]+", s) if p]
     out: list[str] = []
     for p in parts:
@@ -753,13 +757,30 @@ def render_html(data: dict[str, Any]) -> str:
     peak_label = fmt_hour(data["peak_hour"])
     orbit_hrs = fmt_duration(data["total_active_secs"])
 
-    top_skill_raw = data["top_skill_label"]
-    # Truncate gracefully if a skill name is very long
-    if len(top_skill_raw) > 16:
-        top_skill_display = html.escape(top_skill_raw[:15] + "…")
-    else:
-        top_skill_display = html.escape(top_skill_raw)
-    top_skill_sub = html.escape(data["top_skill_sub"])
+    sb_title = html.escape(data.get("skill_board_title", "TOP SKILLS"))
+    sb_total = data.get("skill_board_total", 0)
+    sb_unit = html.escape(data.get("skill_board_unit", "runs"))
+    sb_items = data.get("skill_board_items") or []
+    sb_max = max((it["count"] for it in sb_items), default=1)
+    sb_colors = ["#FBBF24", "#F59E0B", "#D97706"]
+    sb_rows: list[str] = []
+    for idx, it in enumerate(sb_items):
+        nm = html.escape(it["name"])
+        cnt = it["count"]
+        bar_w = max(8, round(100 * cnt / max(sb_max, 1)))
+        col = sb_colors[idx % len(sb_colors)]
+        sb_rows.append(
+            f'<div class="skill-row">'
+            f'  <div class="skill-top">'
+            f'    <span class="skill-name"><span class="skill-rank">0{idx + 1}</span>{nm}</span>'
+            f'    <span class="skill-cnt">{cnt:,}</span>'
+            f'  </div>'
+            f'  <div class="skill-track">'
+            f'    <div class="skill-fill" style="width:{bar_w}%; background:{col};"></div>'
+            f'  </div>'
+            f'</div>'
+        )
+    skill_board_html = "".join(sb_rows) or '<div class="stat-sub">No skill activity yet</div>'
 
     # Card 0 (Tokens): show exact total tokens if logged, else fall back to Prompts Sent
     if data["total_tokens"] > 0:
@@ -1157,18 +1178,89 @@ def render_html(data: dict[str, Any]) -> str:
     color: #F8FAFC;
     font-variant-numeric: tabular-nums;
   }}
-  .stat-val-skill {{
-    font-size: 34px;
-    font-family: "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
-    letter-spacing: -0.02em;
-    color: #FEF3C7;
-  }}
   .stat-sub {{
     font-size: 13px;
     font-weight: 500;
     color: #64748B;
     margin-top: 2px;
     text-align: center;
+  }}
+
+  /* Mini Top Skills leaderboard card */
+  .skills-card {{
+    display: flex;
+    flex-direction: column;
+    padding: 20px 24px 18px 24px;
+    gap: 12px;
+  }}
+  .skills-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }}
+  .skills-title {{
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #94A3B8;
+    text-transform: uppercase;
+  }}
+  .skills-meta {{
+    font-size: 13px;
+    font-weight: 500;
+    color: #64748B;
+  }}
+  .skills-list {{
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 11px;
+  }}
+  .skill-row {{
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .skill-top {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+  }}
+  .skill-name {{
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #FEF3C7;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }}
+  .skill-rank {{
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #94A3B8;
+    margin-right: 7px;
+    font-variant-numeric: tabular-nums;
+  }}
+  .skill-cnt {{
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #FDE68A;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }}
+  .skill-track {{
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(251, 191, 36, 0.12);
+    overflow: hidden;
+  }}
+  .skill-fill {{
+    height: 100%;
+    border-radius: 999px;
   }}
 
   /* Footer */
@@ -1265,10 +1357,14 @@ def render_html(data: dict[str, Any]) -> str:
         <div class="stat-sub">{card2_sub}</div>
       </div>
 
-      <div class="card card-amber stat-card">
-        <div class="stat-val stat-val-skill">{top_skill_display}</div>
-        <div class="kicker">{top_skill_sub}</div>
-        <div class="stat-sub">100% Local • Zero Telemetry</div>
+      <div class="card card-amber skills-card">
+        <div class="skills-header">
+          <div class="skills-title">{sb_title}</div>
+          <div class="skills-meta">{fmt_compact(sb_total)} {sb_unit}</div>
+        </div>
+        <div class="skills-list">
+          {skill_board_html}
+        </div>
       </div>
     </div>
 
