@@ -1370,7 +1370,7 @@ def render_html(data: dict[str, Any]) -> str:
 
     <div class="footer">
       <span>#AntigravityWrapped</span>
-      <span>Generated locally with /wrapped • Desktop + agy CLI</span>
+      <span>github.com/ryanrodemoyer/agy-wrapped</span>
     </div>
   </div>
 </body>
