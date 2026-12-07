@@ -27,7 +27,7 @@ python3 scripts/wrapped.py --year 2026 --output ./antigravity-wrapped-2026.png
 ## How It Works
 - **Unified Desktop + CLI Telemetry**: Scans `~/.gemini/antigravity/`, `~/.gemini/antigravity-cli/`, and `~/.gemini/antigravity-ide/`, deduplicating conversations by ID so nothing is double-counted.
 - **100% Local & Private**: Pure Python stdlib (`json`, `sqlite3`, `datetime`). No backend, no telemetry uploads, no fake cross-user percentiles.
-- **Deterministic Retina PNG**: Renders a crisp `3200×1800` (`1600×900 @2x`) dark-mode Bento Dashboard using local headless Chrome/Chromium—zero `npm` or `pip` installs required.
+- **Cross-Platform (macOS, Linux, Windows)**: Pure Python 3 stdlib (`json`, `sqlite3`, `datetime`). Renders a crisp `3200×1800` (`1600×900 @2x`) PNG using auto-detected headless Chrome, Chromium, Microsoft Edge, or Brave—zero `npm` or `pip` installs required. (Set `ANTIGRAVITY_WRAPPED_BROWSER` if your browser is in a custom path.)
 - **What's on the Card**:
   - Deterministic **Flight Archetype** + **CLI vs. Desktop split**
   - **Active Days** & **Longest Streak**

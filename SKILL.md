@@ -26,13 +26,19 @@ external telemetry.
      a user-specified path if they provided one).
 
 3. Run the bundled generator script (zero third-party dependencies; uses Python
-   stdlib + local Chrome/Chromium):
+   stdlib + local Chrome/Chromium/Edge/Brave on macOS, Linux, and Windows):
 
-   ```bash
-   python3 "<this_skill_dir>/scripts/wrapped.py" \
-     --year <YYYY|all> \
-     --output "<output_png_path>"
-   ```
+   - **macOS / Linux:**
+     ```bash
+     python3 "<this_skill_dir>/scripts/wrapped.py" \
+       --year <YYYY|all> \
+       --output "<output_png_path>"
+     ```
+   - **Windows (PowerShell / cmd):**
+     ```powershell
+     python "<this_skill_dir>\scripts\wrapped.py" --year <YYYY|all> --output "<output_png_path>"
+     ```
+     *(If `python` is unavailable on Windows, fall back to `py -3`.)*
 
    Where `<this_skill_dir>` is the directory containing this `SKILL.md`.
 

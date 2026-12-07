@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import calendar
 import datetime as dt
-import glob
 import html
 import json
 import math
@@ -46,12 +45,24 @@ BROWSER_TOOLS = {"webview_browser", "browser_subagent"}
 
 
 def default_roots() -> list[tuple[str, Path]]:
-    home = Path.home()
-    return [
-        ("desktop", home / ".gemini" / "antigravity"),
-        ("cli", home / ".gemini" / "antigravity-cli"),
-        ("ide", home / ".gemini" / "antigravity-ide"),
-    ]
+    gemini_home = Path(os.environ.get("GEMINI_HOME", Path.home() / ".gemini"))
+    roots: list[tuple[str, Path]] = []
+    if os.environ.get("ANTIGRAVITY_HOME"):
+        roots.append(("desktop", Path(os.environ["ANTIGRAVITY_HOME"])))
+    roots.extend([
+        ("desktop", gemini_home / "antigravity"),
+        ("cli", gemini_home / "antigravity-cli"),
+        ("ide", gemini_home / "antigravity-ide"),
+    ])
+    # Deduplicate by resolved path while preserving order
+    seen: set[Path] = set()
+    unique: list[tuple[str, Path]] = []
+    for label, p in roots:
+        rp = p.expanduser().resolve()
+        if rp not in seen:
+            seen.add(rp)
+            unique.append((label, rp))
+    return unique
 
 
 def parse_iso_local(ts: str) -> dt.datetime | None:
@@ -130,7 +141,8 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         db_path = root / "conversation_summaries.db"
         if db_path.exists():
             try:
-                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                con = sqlite3.connect(db_uri, uri=True)
                 for cid, pid in con.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
                     if cid and pid:
                         parent_map[cid] = pid
@@ -138,9 +150,7 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
             except Exception:
                 pass
 
-        pattern = str(root / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")
-        for fpath_str in glob.glob(pattern):
-            fpath = Path(fpath_str)
+        for fpath in root.glob("brain/*/.system_generated/logs/transcript.jsonl"):
             try:
                 cid = fpath.parents[2].name
                 size = fpath.stat().st_size
@@ -254,8 +264,8 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
                             unique_files.add(file_str)
 
                     if name in ("read_file", "view_file"):
-                        p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "")
-                        m = re.search(r"/skills/([^/]+)/SKILL\.md", p)
+                        p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "").replace("\\", "/")
+                        m = re.search(r"/skills/([^/]+)/SKILL\.md", p, re.IGNORECASE)
                         if m:
                             skill_counts[m.group(1)] += 1
 
@@ -658,7 +668,7 @@ def render_html(data: dict[str, Any]) -> str:
     overflow: hidden;
     background: #07090E;
     color: #F8FAFC;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, "Noto Sans", "Liberation Sans", "DejaVu Sans", sans-serif;
     -webkit-font-smoothing: antialiased;
   }}
   .canvas {{
@@ -888,7 +898,7 @@ def render_html(data: dict[str, Any]) -> str:
   }}
   .stat-val-skill {{
     font-size: 46px;
-    font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+    font-family: "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
     letter-spacing: -0.02em;
     color: #FEF3C7;
   }}
@@ -1007,6 +1017,11 @@ def render_html(data: dict[str, Any]) -> str:
 
 def find_chromium() -> str | None:
     candidates: list[str] = []
+    for env_var in ("ANTIGRAVITY_WRAPPED_BROWSER", "CHROME_PATH"):
+        val = os.environ.get(env_var)
+        if val:
+            candidates.append(val)
+
     sys_name = platform.system()
     if sys_name == "Darwin":
         candidates.extend([
@@ -1014,6 +1029,7 @@ def find_chromium() -> str | None:
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Arc.app/Contents/MacOS/Arc",
         ])
     elif sys_name == "Windows":
         for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
@@ -1023,15 +1039,38 @@ def find_chromium() -> str | None:
                     os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
                     os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
                     os.path.join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                    os.path.join(base, "Chromium", "Application", "chrome.exe"),
                 ])
+    else:
+        candidates.extend([
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+            "/usr/bin/brave-browser",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
+        ])
 
-    for bin_name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "msedge"):
+    for bin_name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "brave-browser",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "chrome",
+        "msedge",
+        "brave",
+    ):
         found = shutil.which(bin_name)
         if found:
             candidates.append(found)
 
     for c in candidates:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
+        if os.path.isfile(c) and (sys_name == "Windows" or os.access(c, os.X_OK)):
             return c
     return None
 
@@ -1046,20 +1085,37 @@ def render_png(html_content: str, output_png: Path) -> bool:
         tmp.write(html_content)
         tmp_path = Path(tmp.name)
 
+    extra_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        extra_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
     try:
-        cmd = [
-            chrome,
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-sandbox",
-            "--force-device-scale-factor=2",
-            "--window-size=1600,900",
-            f"--screenshot={output_png.resolve()}",
-            tmp_path.as_uri(),
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-        return res.returncode == 0 and output_png.exists() and output_png.stat().st_size > 0
+        for headless_flag in ("--headless=new", "--headless"):
+            cmd = [
+                chrome,
+                headless_flag,
+                "--disable-gpu",
+                "--disable-extensions",
+                "--hide-scrollbars",
+                "--no-sandbox",
+                "--force-device-scale-factor=2",
+                "--window-size=1600,900",
+                f"--screenshot={output_png.resolve()}",
+                tmp_path.resolve().as_uri(),
+            ]
+            try:
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=35,
+                    **extra_kwargs,
+                )
+            except Exception:
+                continue
+            if res.returncode == 0 and output_png.exists() and output_png.stat().st_size > 0:
+                return True
+        return False
     finally:
         try:
             tmp_path.unlink()
@@ -1068,6 +1124,13 @@ def render_png(html_content: str, output_png: Path) -> bool:
 
 
 def main() -> int:
+    # Avoid UnicodeEncodeError on Windows cp1252 terminals
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Generate a local, deterministic Antigravity Wrapped PNG.")
     parser.add_argument(
         "--year",
