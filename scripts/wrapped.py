@@ -354,7 +354,7 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         top_skill_sub = f"TOP TOOL • {cnt:,} CALLS"
         top_skill_count = cnt
 
-    # Deterministic Archetype Selection (purely from local ratios)
+    # Deterministic Unlockable Badges (anyone earns every badge whose criteria they meet)
     cmd_calls = tool_counts["run_command"]
     edit_calls = sum(tool_counts[t] for t in EDIT_TOOLS)
     browser_calls = sum(tool_counts[t] for t in BROWSER_TOOLS) + sum(v for k, v in tool_counts.items() if "chrome" in k)
@@ -363,33 +363,42 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     denom = max(total_tool_calls, 1)
     cmd_ratio = cmd_calls / denom
     edit_ratio = edit_calls / denom
-    browser_ratio = browser_calls / denom
+    total_tokens = input_tokens + output_tokens + cache_read_tokens
+    cache_hit_pct = round(100 * cache_read_tokens / max(input_tokens + cache_read_tokens, 1)) if total_tokens > 0 else 0
 
-    if after_hours_pct >= 45:
-        archetype = "The Midnight Architect"
-        accent = "cyan"
-    elif subagents_total >= 40 or (subagents_total >= 15 and subagents_total / max(total_sessions, 1) >= 0.30):
-        archetype = "The Swarm Commander"
-        accent = "violet"
-    elif browser_calls >= 80 and browser_ratio >= 0.05:
-        archetype = "The Browser Whisperer"
-        accent = "cyan"
-    elif cmd_ratio >= 0.30:
-        archetype = "The Terminal Alchemist"
-        accent = "cyan"
-    elif edit_ratio >= 0.22:
-        archetype = "The Velocity Shipper"
-        accent = "amber"
-    else:
-        archetype = "The Zero-G Builder"
-        accent = "cyan"
-
-    # Surface split label
     cli_n = surface_sessions["cli"]
     desk_n = surface_sessions["desktop"] + surface_sessions["ide"]
+    total_surf = max(cli_n + desk_n, 1)
+    cli_pct = round(100 * cli_n / total_surf) if cli_n > 0 else 0
+    desk_pct = (100 - cli_pct) if (cli_n > 0 and desk_n > 0) else (100 if desk_n > 0 else 0)
+
+    badges: list[dict[str, str]] = []
+    if cmd_calls >= 100 and cmd_ratio >= 0.30:
+        badges.append({"name": "Terminal Alchemist", "icon": "⌘", "tone": "cyan"})
+    if total_tokens >= 100_000_000:
+        badges.append({"name": "Token Titan", "icon": "✦", "tone": "violet"})
+    if after_hours_pct >= 40:
+        badges.append({"name": "Midnight Architect", "icon": "☾", "tone": "violet"})
+    if weekend_pct >= 35 and active_days >= 4:
+        badges.append({"name": "Weekend Builder", "icon": "⚡", "tone": "amber"})
+    if subagents_total >= 20 or (subagents_total >= 10 and subagents_total / max(total_sessions, 1) >= 0.25):
+        badges.append({"name": "Swarm Commander", "icon": "◈", "tone": "violet"})
+    if edit_calls >= 100 and edit_ratio >= 0.22:
+        badges.append({"name": "Velocity Shipper", "icon": "▲", "tone": "cyan"})
+    if browser_calls >= 50:
+        badges.append({"name": "Browser Whisperer", "icon": "◎", "tone": "cyan"})
+    if total_tokens >= 10_000_000 and cache_hit_pct >= 85:
+        badges.append({"name": "Cache Master", "icon": "∞", "tone": "emerald"})
+    if total_thinking >= 1000:
+        badges.append({"name": "Deep Thinker", "icon": "◉", "tone": "violet"})
+    if cli_n > 0 and desk_n > 0 and min(cli_pct, desk_pct) >= 20:
+        badges.append({"name": "Dual-Surface", "icon": "⇄", "tone": "cyan"})
+
+    if not badges:
+        badges.append({"name": "First Orbit", "icon": "✦", "tone": "cyan"})
+
+    # Surface split label
     if cli_n > 0 and desk_n > 0:
-        cli_pct = round(100 * cli_n / (cli_n + desk_n))
-        desk_pct = 100 - cli_pct
         surface_badge = f"CLI {cli_pct}% • Desktop {desk_pct}%"
     elif cli_n > 0:
         surface_badge = "agy CLI"
@@ -409,8 +418,7 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     return {
         "year": display_year,
         "all_time": target_year is None,
-        "archetype": archetype,
-        "accent": accent,
+        "badges": badges,
         "surface_badge": surface_badge,
         "surface_sessions": dict(surface_sessions),
         "total_sessions": total_sessions,
@@ -419,8 +427,8 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cache_read_tokens": cache_read_tokens,
-        "total_tokens": input_tokens + output_tokens + cache_read_tokens,
-        "cache_hit_pct": round(100 * cache_read_tokens / max(input_tokens + cache_read_tokens, 1)),
+        "total_tokens": total_tokens,
+        "cache_hit_pct": cache_hit_pct,
         "sessions_with_tokens": sessions_with_tokens,
         "total_tool_calls": total_tool_calls,
         "command_calls": cmd_calls,
@@ -629,8 +637,21 @@ def build_clock_svg(hourly_events: dict[str, int], peak_hour: int) -> str:
 def render_html(data: dict[str, Any]) -> str:
     year_str = "ALL-TIME" if data["all_time"] else str(data["year"])
     title_year = "All-Time" if data["all_time"] else str(data["year"])
-    archetype = html.escape(data["archetype"])
     surface_badge = html.escape(data["surface_badge"])
+
+    # Render earned badges cleanly (show up to 8 badges across 2 rows; overflow to +N more)
+    earned = data.get("badges") or []
+    visible_badges = earned[:7] if len(earned) > 8 else earned
+    badge_chips: list[str] = []
+    for b in visible_badges:
+        tone = html.escape(b.get("tone", "cyan"))
+        icon = html.escape(b.get("icon", "✦"))
+        name = html.escape(b.get("name", ""))
+        badge_chips.append(f'<span class="badge badge-{tone}"><span class="badge-ico">{icon}</span>{name}</span>')
+    if len(earned) > len(visible_badges):
+        extra = len(earned) - len(visible_badges)
+        badge_chips.append(f'<span class="badge badge-muted">+{extra} more</span>')
+    badges_html = "".join(badge_chips)
 
     active_days = f'{data["active_days"]}'
     streak = data["longest_streak"]
@@ -653,14 +674,6 @@ def render_html(data: dict[str, Any]) -> str:
     else:
         top_skill_display = html.escape(top_skill_raw)
     top_skill_sub = html.escape(data["top_skill_sub"])
-
-    # Pick the most interesting 4th hero pill dynamically from real local stats
-    if data["after_hours_pct"] >= 30:
-        trait_pill = f'{data["after_hours_pct"]}% After-Hours'
-    elif data["weekend_pct"] >= 35:
-        trait_pill = f'{data["weekend_pct"]}% Weekend Builder'
-    else:
-        trait_pill = f'{data["artifacts_created"]} Artifacts'
 
     # Card 0 (Tokens): show exact total tokens if logged, else fall back to Prompts Sent
     if data["total_tokens"] > 0:
@@ -726,11 +739,11 @@ def render_html(data: dict[str, Any]) -> str:
   }}
   .row-top {{
     grid-template-columns: 1fr 370px;
-    height: 222px;
+    height: 236px;
   }}
   .row-mid {{
     grid-template-columns: 1fr 370px;
-    height: 356px;
+    height: 342px;
   }}
   .row-bot {{
     grid-template-columns: repeat(4, 1fr);
@@ -789,40 +802,70 @@ def render_html(data: dict[str, Any]) -> str:
     min-width: 0;
   }}
   .hero-title {{
-    font-size: 58px;
+    font-size: 52px;
     font-weight: 800;
     letter-spacing: -0.03em;
-    line-height: 1.05;
+    line-height: 1.04;
     color: #F8FAFC;
   }}
-  .hero-sub {{
-    font-size: 27px;
+  .hero-meta {{
+    font-size: 17px;
     font-weight: 500;
-    letter-spacing: -0.01em;
-    color: #67E8F9;
+    letter-spacing: 0.01em;
+    color: #94A3B8;
   }}
-  .pill-row {{
+  .hero-meta strong {{
+    color: #E2E8F0;
+    font-weight: 600;
+  }}
+  .badge-row {{
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     margin-top: 4px;
   }}
-  .pill {{
+  .badge {{
     display: inline-flex;
     align-items: center;
-    padding: 6px 14px;
+    gap: 6px;
+    padding: 6px 13px;
     border-radius: 999px;
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
     letter-spacing: 0.01em;
-    background: rgba(255, 255, 255, 0.055);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: #CBD5E1;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(255, 255, 255, 0.05);
+    color: #E2E8F0;
   }}
-  .pill-accent {{
-    background: rgba(34, 211, 238, 0.10);
-    border-color: rgba(34, 211, 238, 0.25);
+  .badge-ico {{
+    font-size: 13px;
+    opacity: 0.9;
+  }}
+  .badge-cyan {{
+    background: rgba(34, 211, 238, 0.11);
+    border-color: rgba(34, 211, 238, 0.28);
     color: #A5F3FC;
+  }}
+  .badge-violet {{
+    background: rgba(167, 139, 250, 0.12);
+    border-color: rgba(167, 139, 250, 0.28);
+    color: #DDD6FE;
+  }}
+  .badge-amber {{
+    background: rgba(251, 191, 36, 0.11);
+    border-color: rgba(251, 191, 36, 0.28);
+    color: #FDE68A;
+  }}
+  .badge-emerald {{
+    background: rgba(52, 211, 153, 0.11);
+    border-color: rgba(52, 211, 153, 0.28);
+    color: #A7F3D0;
+  }}
+  .badge-muted {{
+    background: rgba(148, 163, 184, 0.10);
+    border-color: rgba(148, 163, 184, 0.22);
+    color: #94A3B8;
   }}
 
   /* Active Days card */
@@ -986,12 +1029,9 @@ def render_html(data: dict[str, Any]) -> str:
         </div>
         <div class="hero-text">
           <div class="hero-title">Antigravity Wrapped {title_year}</div>
-          <div class="hero-sub">{archetype}</div>
-          <div class="pill-row">
-            <span class="pill pill-accent">{surface_badge}</span>
-            <span class="pill">{sessions:,} Sessions</span>
-            <span class="pill">{orbit_hrs} Active Orbit</span>
-            <span class="pill">{trait_pill}</span>
+          <div class="hero-meta"><strong>{surface_badge}</strong> &nbsp;·&nbsp; {sessions:,} Sessions &nbsp;·&nbsp; {orbit_hrs} Active Orbit</div>
+          <div class="badge-row">
+            {badges_html}
           </div>
         </div>
       </div>

@@ -29,8 +29,24 @@ python3 scripts/wrapped.py --year 2026 --output ./antigravity-wrapped-2026.png
 - **100% Local & Private**: Pure Python stdlib (`json`, `sqlite3`, `datetime`). No backend, no telemetry uploads, no fake cross-user percentiles.
 - **Cross-Platform (macOS, Linux, Windows)**: Pure Python 3 stdlib (`json`, `sqlite3`, `datetime`). Renders a crisp `3200×1800` (`1600×900 @2x`) PNG using auto-detected headless Chrome, Chromium, Microsoft Edge, or Brave—zero `npm` or `pip` installs required. (Set `ANTIGRAVITY_WRAPPED_BROWSER` if your browser is in a custom path.)
 - **What's on the Card**:
-  - Deterministic **Flight Archetype** + **CLI vs. Desktop split**
+  - **Unlockable Badges** (earn every badge whose criteria you meet) + **CLI vs. Desktop split**
   - **Active Days** & **Longest Streak**
   - Real **365-day Orbit Activity Heatmap**
   - Real **24-hour Peak Flow Radial Clock** (local timezone)
   - **Tokens** (input, output, and prompt-cache hit rate), **Tool Calls**, **Files Shaped**, and **Top Skill**
+
+## Unlockable Badges
+
+| Badge | Criteria |
+| :--- | :--- |
+| `⌘ Terminal Alchemist` | `run_command` ≥ 30% of tool calls (and ≥ 100 commands) |
+| `✦ Token Titan` | ≥ 100M total tokens processed |
+| `☾ Midnight Architect` | ≥ 40% of activity between 9 PM and 5 AM local time |
+| `⚡ Weekend Builder` | ≥ 35% of activity on weekends (and ≥ 4 active days) |
+| `◈ Swarm Commander` | ≥ 20 subagents spawned (or ≥ 10 at ≥ 25% of sessions) |
+| `▲ Velocity Shipper` | File edits/writes ≥ 22% of tool calls (and ≥ 100 edits) |
+| `◎ Browser Whisperer` | ≥ 50 browser / Chrome DevTools calls |
+| `∞ Cache Master` | ≥ 85% prompt cache hit rate (with ≥ 10M tokens) |
+| `◉ Deep Thinker` | ≥ 1,000 thinking turns |
+| `⇄ Dual-Surface` | Active in both `agy` CLI and Desktop (≥ 20% each) |
+| `✦ First Orbit` | Starter badge before unlocking any of the above |

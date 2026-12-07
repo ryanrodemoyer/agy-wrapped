@@ -45,6 +45,6 @@ external telemetry.
 4. Present the result:
    - Share a clickable link to the generated PNG (and in Desktop, inspect or
      embed it if helpful).
-   - Keep the summary brief—highlight the user's computed **Archetype**,
+   - Keep the summary brief—highlight the user's **Earned Badges**, **Tokens**,
      **Active Days**, **Peak Flow Hour**, and **Tool Calls** directly from the
      script output (never fabricate or modify metrics).
