@@ -92,9 +92,39 @@ def parse_tool_args(tc: dict[str, Any]) -> dict[str, Any]:
     return args if isinstance(args, dict) else {}
 
 
+def unwrap_arg_str(val: Any) -> str:
+    """Unwrap Antigravity's occasionally double-JSON-encoded string args (e.g. '"C:\\\\Users\\\\..."')."""
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                s = decoded
+        except Exception:
+            s = s[1:-1]
+    return s
+
+
+def extract_skill_from_path(raw_path: Any) -> str | None:
+    p = unwrap_arg_str(raw_path)
+    if not p:
+        return None
+    norm = re.sub(r"[/\\]+", "/", p).strip()
+    # Match .../skills/<name>/SKILL.md or any .../<name>/SKILL.md
+    m = re.search(r"/skills/([^/]+)/SKILL\.md(?:\b|$)", norm, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"/([^/]+)/SKILL\.md(?:\b|$)", norm, re.IGNORECASE)
+    if m2 and m2.group(1).lower() not in ("skills", ".agents", ".agent", "config"):
+        return m2.group(1)
+    return None
+
+
 def count_lines_and_file(tool_name: str, args: dict[str, Any]) -> tuple[int, str | None]:
     file_path = args.get("Path") or args.get("TargetFile") or args.get("path")
-    file_str = str(file_path) if file_path else None
+    file_str = unwrap_arg_str(file_path) or None
     lines = 0
 
     if tool_name == "write_file":
@@ -286,10 +316,10 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
                             unique_files.add(file_str)
 
                     if name in ("read_file", "view_file"):
-                        p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "").replace("\\", "/")
-                        m = re.search(r"/skills/([^/]+)/SKILL\.md", p, re.IGNORECASE)
-                        if m:
-                            skill_counts[m.group(1)] += 1
+                        raw_p = args.get("Path") or args.get("AbsolutePath") or args.get("path") or ""
+                        sk_name = extract_skill_from_path(raw_p)
+                        if sk_name:
+                            skill_counts[sk_name] += 1
 
         if session_in_year:
             total_sessions += 1
