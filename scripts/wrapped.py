@@ -43,6 +43,48 @@ READ_TOOLS = {"read_file", "view_file", "view_file_outline", "view_code_item", "
 SUBAGENT_TOOLS = {"invoke_subagent", "browser_subagent", "swarm"}
 BROWSER_TOOLS = {"webview_browser", "browser_subagent"}
 
+EXT_TO_LANG = {
+    ".py": "Python",
+    ".cs": "C#",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+    ".mjs": "JavaScript",
+    ".swift": "Swift",
+    ".go": "Go",
+    ".rs": "Rust",
+    ".java": "Java",
+    ".kt": "Kotlin",
+    ".rb": "Ruby",
+    ".php": "PHP",
+    ".cpp": "C++",
+    ".cc": "C++",
+    ".cxx": "C++",
+    ".hpp": "C++",
+    ".c": "C",
+    ".h": "C/C++",
+    ".sql": "SQL",
+    ".sh": "Shell",
+    ".zsh": "Shell",
+    ".bash": "Shell",
+    ".ps1": "PowerShell",
+    ".html": "HTML",
+    ".css": "CSS",
+    ".scss": "CSS",
+    ".axaml": "XAML",
+    ".xaml": "XAML",
+    ".dart": "Dart",
+    ".vue": "Vue",
+    ".svelte": "Svelte",
+    ".r": "R",
+    ".scala": "Scala",
+    ".ex": "Elixir",
+    ".exs": "Elixir",
+    ".lua": "Lua",
+    ".zig": "Zig",
+}
+
 
 def default_roots() -> list[tuple[str, Path]]:
     gemini_home = Path(os.environ.get("GEMINI_HOME", Path.home() / ".gemini"))
@@ -198,10 +240,14 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     slash_counts: Counter[str] = Counter()
     mcp_counts: Counter[str] = Counter()
     model_counts: Counter[str] = Counter()
+    lang_counts: Counter[str] = Counter()
     unique_files: set[str] = set()
 
     total_sessions = 0
     total_prompts = 0
+    total_prompt_chars = 0
+    polite_prompts = 0
+    media_turns = 0
     total_thinking = 0
     total_tool_calls = 0
     total_lines_shaped = 0
@@ -269,9 +315,16 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
                 if ev_type == "USER_INPUT":
                     total_prompts += 1
                     content = str(ev.get("content") or "").strip()
+                    if content:
+                        total_prompt_chars += len(content)
+                        if re.search(r"\b(please|thanks|thank you|thx)\b", content, re.IGNORECASE):
+                            polite_prompts += 1
                     first_tok = content.split()[0].lower() if content else ""
                     if first_tok in KNOWN_SLASH_COMMANDS:
                         slash_counts[first_tok] += 1
+
+                if ev.get("media"):
+                    media_turns += 1
 
                 if ev.get("thinking"):
                     total_thinking += 1
@@ -314,6 +367,10 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
                         total_lines_shaped += lines
                         if file_str:
                             unique_files.add(file_str)
+                            ext = Path(file_str.replace("\\", "/")).suffix.lower()
+                            lang = EXT_TO_LANG.get(ext)
+                            if lang:
+                                lang_counts[lang] += 1
 
                     if name in ("read_file", "view_file"):
                         raw_p = args.get("Path") or args.get("AbsolutePath") or args.get("path") or ""
@@ -429,9 +486,20 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         badges.append({"name": "Deep Thinker", "icon": "◉", "tone": "violet"})
     if cli_n > 0 and desk_n > 0 and min(cli_pct, desk_pct) >= 20:
         badges.append({"name": "Dual-Surface", "icon": "⇄", "tone": "cyan"})
+    if media_turns >= 50:
+        badges.append({"name": "Visual Thinker", "icon": "◩", "tone": "emerald"})
+    if polite_prompts >= 50 or (total_prompts >= 40 and polite_prompts / max(total_prompts, 1) >= 0.15):
+        badges.append({"name": "Polite Pilot", "icon": "♡", "tone": "amber"})
+    avg_prompt_chars = round(total_prompt_chars / max(total_prompts, 1)) if total_prompts > 0 else 0
+    if total_prompts >= 50 and avg_prompt_chars >= 300:
+        badges.append({"name": "Spec Writer", "icon": "¶", "tone": "cyan"})
+    if len(lang_counts) >= 4:
+        badges.append({"name": "Polyglot", "icon": "❖", "tone": "violet"})
 
     if not badges:
         badges.append({"name": "First Orbit", "icon": "✦", "tone": "cyan"})
+
+    top_languages = [lang for lang, _ in lang_counts.most_common(3)]
 
     # Surface split label
     if cli_n > 0 and desk_n > 0:
@@ -515,6 +583,10 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         "hourly_events": {str(h): hourly_events[h] for h in range(24)},
         "top_tools": tool_counts.most_common(5),
         "top_skills": skill_counts.most_common(5),
+        "top_languages": top_languages,
+        "media_turns": media_turns,
+        "polite_prompts": polite_prompts,
+        "avg_prompt_chars": avg_prompt_chars,
         "model_breakdown": model_breakdown,
         "total_model_turns": total_model_turns,
     }
@@ -729,9 +801,9 @@ def render_html(data: dict[str, Any]) -> str:
     title_year = "All-Time" if data["all_time"] else str(data["year"])
     surface_badge = html.escape(data["surface_badge"])
 
-    # Render earned badges cleanly (show up to 8 badges across 2 rows; overflow to +N more)
+    # Render earned badges cleanly (show up to 10 badges across 2 rows; overflow to +N more)
     earned = data.get("badges") or []
-    visible_badges = earned[:7] if len(earned) > 8 else earned
+    visible_badges = earned[:9] if len(earned) > 10 else earned
     badge_chips: list[str] = []
     for b in visible_badges:
         tone = html.escape(b.get("tone", "cyan"))
@@ -742,6 +814,13 @@ def render_html(data: dict[str, Any]) -> str:
         extra = len(earned) - len(visible_badges)
         badge_chips.append(f'<span class="badge badge-muted">+{extra} more</span>')
     badges_html = "".join(badge_chips)
+
+    top_langs = data.get("top_languages") or []
+    lang_pill_html = (
+        f'<span class="lang-pill"><span class="lang-ico">&lt;/&gt;</span>{" · ".join(html.escape(l) for l in top_langs)}</span>'
+        if top_langs
+        else ""
+    )
 
     active_days = f'{data["active_days"]}'
     streak = data["longest_streak"]
@@ -958,7 +1037,11 @@ def render_html(data: dict[str, Any]) -> str:
     color: #F8FAFC;
   }}
   .hero-meta {{
-    font-size: 17px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 16px;
     font-weight: 500;
     letter-spacing: 0.01em;
     color: #94A3B8;
@@ -966,6 +1049,23 @@ def render_html(data: dict[str, Any]) -> str:
   .hero-meta strong {{
     color: #E2E8F0;
     font-weight: 600;
+  }}
+  .lang-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 11px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    background: rgba(148, 163, 184, 0.11);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    color: #E2E8F0;
+  }}
+  .lang-ico {{
+    font-family: "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    font-size: 11.5px;
+    color: #67E8F9;
   }}
   .badge-row {{
     display: flex;
@@ -1304,7 +1404,10 @@ def render_html(data: dict[str, Any]) -> str:
         </div>
         <div class="hero-text">
           <div class="hero-title">Antigravity Wrapped {title_year}</div>
-          <div class="hero-meta"><strong>{surface_badge}</strong> &nbsp;·&nbsp; {sessions:,} Sessions &nbsp;·&nbsp; {orbit_hrs} Active Orbit</div>
+          <div class="hero-meta">
+            <span><strong>{surface_badge}</strong> &nbsp;·&nbsp; {sessions:,} Sessions &nbsp;·&nbsp; {orbit_hrs} Active Orbit</span>
+            {lang_pill_html}
+          </div>
           <div class="badge-row">
             {badges_html}
           </div>
