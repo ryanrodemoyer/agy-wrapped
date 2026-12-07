@@ -167,6 +167,7 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     skill_counts: Counter[str] = Counter()
     slash_counts: Counter[str] = Counter()
     mcp_counts: Counter[str] = Counter()
+    model_counts: Counter[str] = Counter()
     unique_files: set[str] = set()
 
     total_sessions = 0
@@ -244,6 +245,10 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
 
                 if ev.get("thinking"):
                     total_thinking += 1
+
+                model_name = ev.get("model")
+                if isinstance(model_name, str) and model_name.strip():
+                    model_counts[model_name.strip()] += 1
 
                 it = ev.get("input_tokens")
                 ot = ev.get("output_tokens")
@@ -415,6 +420,33 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     else:
         display_year = dt.date.today().year
 
+    # Model usage breakdown (top 4 models with percentages)
+    total_model_turns = sum(model_counts.values())
+    model_breakdown: list[dict[str, Any]] = []
+    if total_model_turns > 0:
+        top_models = model_counts.most_common(4)
+        shown_turns = sum(c for _, c in top_models)
+        for m_raw, cnt in top_models:
+            pct = max(1, round(100 * cnt / total_model_turns))
+            model_breakdown.append({
+                "raw": m_raw,
+                "label": format_model_name(m_raw),
+                "turns": cnt,
+                "pct": pct,
+            })
+        rem = total_model_turns - shown_turns
+        if rem > 0 and len(model_breakdown) == 4:
+            # Replace 4th slot with "Other" only if there are 5+ distinct models
+            if len(model_counts) > 4:
+                rem_total = total_model_turns - sum(c for _, c in top_models[:3])
+                model_breakdown = model_breakdown[:3]
+                model_breakdown.append({
+                    "raw": "other",
+                    "label": "Other Models",
+                    "turns": rem_total,
+                    "pct": max(1, round(100 * rem_total / total_model_turns)),
+                })
+
     return {
         "year": display_year,
         "all_time": target_year is None,
@@ -451,7 +483,28 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         "hourly_events": {str(h): hourly_events[h] for h in range(24)},
         "top_tools": tool_counts.most_common(5),
         "top_skills": skill_counts.most_common(5),
+        "model_breakdown": model_breakdown,
+        "total_model_turns": total_model_turns,
     }
+
+
+def format_model_name(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("models/"):
+        s = s[len("models/"):]
+    s = re.sub(r"-tiered-", "-", s, flags=re.IGNORECASE)
+    parts = [p for p in re.split(r"[-_]+", s) if p]
+    out: list[str] = []
+    for p in parts:
+        pl = p.lower()
+        if pl in ("gpt", "o1", "o3", "o4"):
+            out.append(p.upper())
+        elif re.match(r"^\d+(\.\d+)?$", p):
+            out.append(p)
+        else:
+            out.append(p.capitalize())
+    label = " ".join(out)
+    return label[:26] + "…" if len(label) > 27 else label
 
 
 def fmt_compact(n: int) -> str:
@@ -485,23 +538,27 @@ def fmt_duration(secs: int) -> str:
     return f"{mins}m"
 
 
-def build_heatmap_svg(year: int, daily_events: dict[str, int]) -> str:
-    # Build 53-column x 7-row contribution grid for `year` (Sunday-start like GitHub)
-    jan1 = dt.date(year, 1, 1)
+def build_heatmap_svg(year: int, daily_events: dict[str, int], start_month: int = 1) -> str:
+    # Build contribution grid for `year` from `start_month`..12 (Sunday-start like GitHub)
+    start_date = dt.date(year, start_month, 1)
     dec31 = dt.date(year, 12, 31)
     # Shift back to Sunday (weekday(): Mon=0..Sun=6 -> (weekday+1)%7 days since Sun)
-    start_sun = jan1 - dt.timedelta(days=(jan1.weekday() + 1) % 7)
+    start_sun = start_date - dt.timedelta(days=(start_date.weekday() + 1) % 7)
+    total_days = (dec31 - start_sun).days + 1
+    cols = math.ceil(total_days / 7)
 
-    vals = [v for k, v in daily_events.items() if k.startswith(f"{year}-") and v > 0]
+    vals = [
+        v for k, v in daily_events.items()
+        if k.startswith(f"{year}-") and v > 0 and dt.date.fromisoformat(k) >= start_date
+    ]
     max_val = max(vals) if vals else 1
 
-    # Teal -> Cyan -> Violet progression across the year (matching Variation 5)
-    cell = 13
-    gap = 4
+    # Teal -> Cyan -> Violet progression across the range
+    cell = 16 if start_month >= 6 else 13
+    gap = 5 if start_month >= 6 else 4
     step = cell + gap
-    cols = 53
     width = cols * step - gap
-    height = 7 * step - gap + 22  # space for month labels
+    height = 7 * step - gap + 24  # space for month labels
 
     rects: list[str] = []
     month_labels: list[str] = []
@@ -512,14 +569,14 @@ def build_heatmap_svg(year: int, daily_events: dict[str, int]) -> str:
             d = start_sun + dt.timedelta(days=col * 7 + row)
             x = col * step
             y = row * step
-            if d < jan1 or d > dec31:
+            if d < start_date or d > dec31:
                 continue
 
             if d.month not in seen_months and d.day <= 7:
                 seen_months.add(d.month)
                 mname = calendar.month_abbr[d.month].upper()
                 month_labels.append(
-                    f'<text x="{x}" y="{7 * step + 14}" fill="#64748B" font-size="10" '
+                    f'<text x="{x}" y="{7 * step + 16}" fill="#64748B" font-size="11" '
                     f'font-weight="600" letter-spacing="0.06em" font-family="Inter, -apple-system, sans-serif">{mname}</text>'
                 )
 
@@ -528,9 +585,8 @@ def build_heatmap_svg(year: int, daily_events: dict[str, int]) -> str:
                 fill = "#171C28"
                 opacity = "1"
             else:
-                # Log-scaled intensity so both medium and peak days glow cleanly
                 intensity = math.log1p(count) / math.log1p(max_val)
-                t = col / max(cols - 1, 1)  # 0 (Jan: teal) -> 0.5 (Jun: cyan) -> 1 (Dec: violet)
+                t = col / max(cols - 1, 1)
                 if t < 0.5:
                     u = t * 2
                     r = int(20 + (56 - 20) * u)
@@ -545,7 +601,7 @@ def build_heatmap_svg(year: int, daily_events: dict[str, int]) -> str:
                 opacity = f"{0.28 + 0.72 * intensity:.2f}"
 
             rects.append(
-                f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="3.2" '
+                f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="3.5" '
                 f'fill="{fill}" fill-opacity="{opacity}" />'
             )
 
@@ -695,8 +751,47 @@ def render_html(data: dict[str, Any]) -> str:
         card2_label = "SUBAGENTS RUN"
         card2_sub = f'{data["artifacts_created"]} artifacts • {prompts:,} prompts'
 
-    heatmap_svg = build_heatmap_svg(data["year"], data["daily_events"])
+    models = data.get("model_breakdown") or []
+    has_models = len(models) > 0
+    heatmap_svg = build_heatmap_svg(data["year"], data["daily_events"], start_month=6 if has_models else 1)
+    heatmap_title = f"ORBIT ACTIVITY • JUN–DEC {year_str}" if has_models else f"ORBIT ACTIVITY {year_str}"
     clock_svg = build_clock_svg(data["hourly_events"], data["peak_hour"])
+
+    bar_colors = ["#22D3EE", "#818CF8", "#A855F7", "#F59E0B"]
+    model_rows_html: list[str] = []
+    for idx, m in enumerate(models):
+        col = bar_colors[idx % len(bar_colors)]
+        lbl = html.escape(m["label"])
+        pct = m["pct"]
+        turns = m["turns"]
+        bar_w = max(6, min(100, pct))
+        model_rows_html.append(
+            f'<div class="model-item">'
+            f'  <div class="model-top">'
+            f'    <span class="model-name">{lbl}</span>'
+            f'    <span class="model-pct">{pct}%</span>'
+            f'  </div>'
+            f'  <div class="model-track">'
+            f'    <div class="model-fill" style="width:{bar_w}%; background:{col};"></div>'
+            f'  </div>'
+            f'  <div class="model-turns">{turns:,} turns</div>'
+            f'</div>'
+        )
+
+    model_card_html = (
+        f'''      <div class="card card-cyan model-card">
+        <div class="card-header">
+          <div class="card-label">MODEL MIX</div>
+          <div class="card-meta">{data.get("total_model_turns", 0):,} turns</div>
+        </div>
+        <div class="model-list">
+          {"".join(model_rows_html)}
+        </div>
+      </div>'''
+        if has_models
+        else ""
+    )
+    mid_row_class = "row row-mid row-mid-3" if has_models else "row row-mid"
 
     return f'''<!DOCTYPE html>
 <html lang="en">
@@ -744,6 +839,9 @@ def render_html(data: dict[str, Any]) -> str:
   .row-mid {{
     grid-template-columns: 1fr 370px;
     height: 342px;
+  }}
+  .row-mid-3 {{
+    grid-template-columns: 1fr 390px 330px;
   }}
   .row-bot {{
     grid-template-columns: repeat(4, 1fr);
@@ -935,6 +1033,61 @@ def render_html(data: dict[str, Any]) -> str:
     justify-content: center;
   }}
 
+  /* Model Mix card */
+  .model-card {{
+    display: flex;
+    flex-direction: column;
+    padding: 26px 28px 22px 28px;
+    gap: 16px;
+  }}
+  .model-list {{
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 14px;
+  }}
+  .model-item {{
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }}
+  .model-top {{
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }}
+  .model-name {{
+    font-size: 14.5px;
+    font-weight: 600;
+    color: #E2E8F0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .model-pct {{
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #F8FAFC;
+    font-variant-numeric: tabular-nums;
+  }}
+  .model-track {{
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.14);
+    overflow: hidden;
+  }}
+  .model-fill {{
+    height: 100%;
+    border-radius: 999px;
+  }}
+  .model-turns {{
+    font-size: 11.5px;
+    color: #64748B;
+  }}
+
   /* Clock card */
   .clock-card {{
     display: flex;
@@ -1043,16 +1196,18 @@ def render_html(data: dict[str, Any]) -> str:
       </div>
     </div>
 
-    <div class="row row-mid">
+    <div class="{mid_row_class}">
       <div class="card heatmap-card">
         <div class="card-header">
-          <div class="card-label">ORBIT ACTIVITY {year_str}</div>
-          <div class="card-meta">{prompts:,} Prompts • {data["total_thinking"]:,} Thinking Turns</div>
+          <div class="card-label">{heatmap_title}</div>
+          <div class="card-meta">{prompts:,} Prompts • {data["total_thinking"]:,} Thinking</div>
         </div>
         <div class="heatmap-wrap">
           {heatmap_svg}
         </div>
       </div>
+
+{model_card_html}
 
       <div class="card card-violet clock-card">
         {clock_svg}

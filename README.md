@@ -31,7 +31,8 @@ python3 scripts/wrapped.py --year 2026 --output ./antigravity-wrapped-2026.png
 - **What's on the Card**:
   - **Unlockable Badges** (earn every badge whose criteria you meet) + **CLI vs. Desktop split**
   - **Active Days** & **Longest Streak**
-  - Real **365-day Orbit Activity Heatmap**
+  - Real **Orbit Activity Heatmap** (automatically condenses to Jun–Dec when **Model Mix** data is available, otherwise shows full Jan–Dec)
+  - **Model Mix** breakdown (when per-turn model logs are present)
   - Real **24-hour Peak Flow Radial Clock** (local timezone)
   - **Tokens** (input, output, and prompt-cache hit rate), **Tool Calls**, **Files Shaped**, and **Top Skill**
 
