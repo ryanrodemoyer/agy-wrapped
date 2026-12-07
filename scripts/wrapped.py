@@ -181,10 +181,15 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
     total_active_secs = 0
     after_hours_events = 0
     weekend_events = 0
+    input_tokens = 0
+    output_tokens = 0
+    cache_read_tokens = 0
+    sessions_with_tokens = 0
 
     for cid, (surface, fpath, _size) in conv_files.items():
         session_timestamps: list[dt.datetime] = []
         session_in_year = False
+        session_has_tokens = False
 
         try:
             fh = fpath.open("r", encoding="utf-8", errors="replace")
@@ -240,6 +245,18 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
                 if ev.get("thinking"):
                     total_thinking += 1
 
+                it = ev.get("input_tokens")
+                ot = ev.get("output_tokens")
+                ct = ev.get("cache_read_tokens")
+                if it is not None or ot is not None or ct is not None:
+                    session_has_tokens = True
+                    try:
+                        input_tokens += int(it or 0)
+                        output_tokens += int(ot or 0)
+                        cache_read_tokens += int(ct or 0)
+                    except (TypeError, ValueError):
+                        pass
+
                 for tc in (ev.get("tool_calls") or []):
                     if not isinstance(tc, dict):
                         continue
@@ -272,6 +289,8 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         if session_in_year:
             total_sessions += 1
             surface_sessions[surface] += 1
+            if session_has_tokens:
+                sessions_with_tokens += 1
             if cid in parent_map:
                 subagent_child_sessions += 1
 
@@ -397,6 +416,12 @@ def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict
         "total_sessions": total_sessions,
         "total_prompts": total_prompts,
         "total_thinking": total_thinking,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "total_tokens": input_tokens + output_tokens + cache_read_tokens,
+        "cache_hit_pct": round(100 * cache_read_tokens / max(input_tokens + cache_read_tokens, 1)),
+        "sessions_with_tokens": sessions_with_tokens,
         "total_tool_calls": total_tool_calls,
         "command_calls": cmd_calls,
         "edit_calls": edit_calls,
@@ -637,6 +662,16 @@ def render_html(data: dict[str, Any]) -> str:
     else:
         trait_pill = f'{data["artifacts_created"]} Artifacts'
 
+    # Card 0 (Tokens): show exact total tokens if logged, else fall back to Prompts Sent
+    if data["total_tokens"] > 0:
+        tok_val = fmt_compact(data["total_tokens"])
+        tok_label = "TOKENS"
+        tok_sub = f'{fmt_compact(data["input_tokens"])} in • {fmt_compact(data["output_tokens"])} out • {data["cache_hit_pct"]}% cached'
+    else:
+        tok_val = fmt_compact(prompts)
+        tok_label = "PROMPTS SENT"
+        tok_sub = f'{data["total_thinking"]:,} thinking turns'
+
     # Card 2: Exact files shaped (never undercounted by compact transcript truncation)
     if data["unique_files"] > 0:
         card2_val = fmt_compact(data["unique_files"])
@@ -698,7 +733,7 @@ def render_html(data: dict[str, Any]) -> str:
     height: 356px;
   }}
   .row-bot {{
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     height: 202px;
   }}
   .card {{
@@ -886,10 +921,10 @@ def render_html(data: dict[str, Any]) -> str:
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 22px 24px;
+    padding: 20px 18px;
   }}
   .stat-val {{
-    font-size: 62px;
+    font-size: 56px;
     font-weight: 800;
     letter-spacing: -0.03em;
     line-height: 1.05;
@@ -897,16 +932,17 @@ def render_html(data: dict[str, Any]) -> str:
     font-variant-numeric: tabular-nums;
   }}
   .stat-val-skill {{
-    font-size: 46px;
+    font-size: 34px;
     font-family: "SF Mono", "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
     letter-spacing: -0.02em;
     color: #FEF3C7;
   }}
   .stat-sub {{
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 500;
     color: #64748B;
     margin-top: 2px;
+    text-align: center;
   }}
 
   /* Footer */
@@ -986,6 +1022,12 @@ def render_html(data: dict[str, Any]) -> str:
     </div>
 
     <div class="row row-bot">
+      <div class="card card-cyan stat-card">
+        <div class="stat-val">{tok_val}</div>
+        <div class="kicker">{tok_label}</div>
+        <div class="stat-sub">{tok_sub}</div>
+      </div>
+
       <div class="card card-cyan stat-card">
         <div class="stat-val">{tool_calls_fmt}</div>
         <div class="kicker">TOOL CALLS</div>

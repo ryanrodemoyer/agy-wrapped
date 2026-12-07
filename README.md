@@ -33,4 +33,4 @@ python3 scripts/wrapped.py --year 2026 --output ./antigravity-wrapped-2026.png
   - **Active Days** & **Longest Streak**
   - Real **365-day Orbit Activity Heatmap**
   - Real **24-hour Peak Flow Radial Clock** (local timezone)
-  - **Tool Calls**, **Files Shaped**, and **Top Skill**
+  - **Tokens** (input, output, and prompt-cache hit rate), **Tool Calls**, **Files Shaped**, and **Top Skill**
