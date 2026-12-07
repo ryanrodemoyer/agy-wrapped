@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+"""
+Antigravity Wrapped (/wrapped) — Local, zero-backend, deterministic PNG generator.
+
+Scans Antigravity Desktop (~/.gemini/antigravity), agy CLI (~/.gemini/antigravity-cli),
+and Antigravity IDE (~/.gemini/antigravity-ide), deduplicates conversations by ID,
+computes unified year-in-review telemetry, and renders a dark-mode Editorial Bento PNG.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import datetime as dt
+import glob
+import html
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+
+KNOWN_SLASH_COMMANDS = {
+    "/goal", "/plan", "/boost", "/swarm", "/browser", "/schedule",
+    "/compact", "/grill-me", "/teamwork", "/learn", "/plugin",
+    "/automation", "/wrapped",
+}
+
+EDIT_TOOLS = {
+    "edit_file", "write_file", "write_to_file",
+    "replace_file_content", "multi_replace_file_content",
+}
+
+READ_TOOLS = {"read_file", "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name", "list_dir"}
+SUBAGENT_TOOLS = {"invoke_subagent", "browser_subagent", "swarm"}
+BROWSER_TOOLS = {"webview_browser", "browser_subagent"}
+
+
+def default_roots() -> list[tuple[str, Path]]:
+    home = Path.home()
+    return [
+        ("desktop", home / ".gemini" / "antigravity"),
+        ("cli", home / ".gemini" / "antigravity-cli"),
+        ("ide", home / ".gemini" / "antigravity-ide"),
+    ]
+
+
+def parse_iso_local(ts: str) -> dt.datetime | None:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is not None:
+            return parsed.astimezone()
+        return parsed
+    except Exception:
+        return None
+
+
+def parse_tool_args(tc: dict[str, Any]) -> dict[str, Any]:
+    args = tc.get("arguments")
+    if args is None:
+        args = tc.get("args")
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            return {}
+    return args if isinstance(args, dict) else {}
+
+
+def count_lines_and_file(tool_name: str, args: dict[str, Any]) -> tuple[int, str | None]:
+    file_path = args.get("Path") or args.get("TargetFile") or args.get("path")
+    file_str = str(file_path) if file_path else None
+    lines = 0
+
+    if tool_name == "write_file":
+        content = args.get("Content") or ""
+        if isinstance(content, str) and content:
+            lines = content.count("\n") + 1
+    elif tool_name == "write_to_file":
+        content = args.get("CodeContent") or ""
+        if isinstance(content, str) and content:
+            lines = content.count("\n") + 1
+    elif tool_name == "edit_file":
+        repl = args.get("Replacement")
+        if isinstance(repl, str) and repl:
+            lines += repl.count("\n") + 1
+        edits = args.get("Edits")
+        if isinstance(edits, list):
+            for e in edits:
+                if isinstance(e, dict) and isinstance(e.get("Replacement"), str):
+                    lines += e["Replacement"].count("\n") + 1
+    elif tool_name == "replace_file_content":
+        repl = args.get("ReplacementContent") or ""
+        if isinstance(repl, str) and repl:
+            lines = repl.count("\n") + 1
+    elif tool_name == "multi_replace_file_content":
+        chunks = args.get("ReplacementChunks")
+        if isinstance(chunks, list):
+            for ch in chunks:
+                if isinstance(ch, dict) and isinstance(ch.get("ReplacementContent"), str):
+                    lines += ch["ReplacementContent"].count("\n") + 1
+
+    return lines, file_str
+
+
+def collect_data(roots: list[tuple[str, Path]], target_year: int | None) -> dict[str, Any]:
+    # Deduplicate conversations across roots by conversation_id
+    # Prefer the copy with the larger transcript file if somehow duplicated.
+    conv_files: dict[str, tuple[str, Path, int]] = {}
+    parent_map: dict[str, str] = {}
+
+    for surface, root in roots:
+        if not root.exists():
+            continue
+
+        db_path = root / "conversation_summaries.db"
+        if db_path.exists():
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                for cid, pid in con.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
+                    if cid and pid:
+                        parent_map[cid] = pid
+                con.close()
+            except Exception:
+                pass
+
+        pattern = str(root / "brain" / "*" / ".system_generated" / "logs" / "transcript.jsonl")
+        for fpath_str in glob.glob(pattern):
+            fpath = Path(fpath_str)
+            try:
+                cid = fpath.parents[2].name
+                size = fpath.stat().st_size
+            except Exception:
+                continue
+            prev = conv_files.get(cid)
+            if prev is None or size > prev[2]:
+                conv_files[cid] = (surface, fpath, size)
+
+    daily_events: Counter[str] = Counter()
+    hourly_events: Counter[int] = Counter()
+    surface_sessions: Counter[str] = Counter()
+    tool_counts: Counter[str] = Counter()
+    skill_counts: Counter[str] = Counter()
+    slash_counts: Counter[str] = Counter()
+    mcp_counts: Counter[str] = Counter()
+    unique_files: set[str] = set()
+
+    total_sessions = 0
+    total_prompts = 0
+    total_thinking = 0
+    total_tool_calls = 0
+    total_lines_shaped = 0
+    subagent_calls = 0
+    subagent_child_sessions = 0
+    artifacts_created = 0
+    longest_session_secs = 0
+    total_active_secs = 0
+    after_hours_events = 0
+    weekend_events = 0
+
+    for cid, (surface, fpath, _size) in conv_files.items():
+        session_timestamps: list[dt.datetime] = []
+        session_in_year = False
+
+        try:
+            fh = fpath.open("r", encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+        with fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+
+                ts = parse_iso_local(ev.get("created_at"))
+                if ts is not None:
+                    if target_year is not None and ts.year != target_year:
+                        continue
+                    session_in_year = True
+                    session_timestamps.append(ts)
+                    day_key = ts.strftime("%Y-%m-%d")
+                    ev_type = ev.get("type")
+
+                    # Weight user inputs and tool calls for real activity density
+                    weight = 0
+                    if ev_type == "USER_INPUT":
+                        weight = 2
+                    elif ev.get("tool_calls"):
+                        weight = len(ev.get("tool_calls") or [])
+                    elif ev_type == "PLANNER_RESPONSE":
+                        weight = 1
+
+                    if weight > 0:
+                        daily_events[day_key] += weight
+                        hourly_events[ts.hour] += weight
+                        if ts.hour >= 21 or ts.hour < 5:
+                            after_hours_events += weight
+                        if ts.weekday() >= 5:
+                            weekend_events += weight
+                else:
+                    if target_year is not None and not session_in_year:
+                        continue
+
+                ev_type = ev.get("type")
+                if ev_type == "USER_INPUT":
+                    total_prompts += 1
+                    content = str(ev.get("content") or "").strip()
+                    first_tok = content.split()[0].lower() if content else ""
+                    if first_tok in KNOWN_SLASH_COMMANDS:
+                        slash_counts[first_tok] += 1
+
+                if ev.get("thinking"):
+                    total_thinking += 1
+
+                for tc in (ev.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    name = tc.get("name") or tc.get("tool_name")
+                    if not name:
+                        continue
+                    total_tool_calls += 1
+                    tool_counts[name] += 1
+                    args = parse_tool_args(tc)
+
+                    if name in SUBAGENT_TOOLS:
+                        subagent_calls += 1
+                    if name.startswith("mcp_"):
+                        parts = name.split("_")
+                        server = parts[1] if len(parts) > 1 else name
+                        mcp_counts[server] += 1
+
+                    if name in EDIT_TOOLS:
+                        lines, file_str = count_lines_and_file(name, args)
+                        total_lines_shaped += lines
+                        if file_str:
+                            unique_files.add(file_str)
+
+                    if name in ("read_file", "view_file"):
+                        p = str(args.get("Path") or args.get("AbsolutePath") or args.get("path") or "")
+                        m = re.search(r"/skills/([^/]+)/SKILL\.md", p)
+                        if m:
+                            skill_counts[m.group(1)] += 1
+
+        if session_in_year:
+            total_sessions += 1
+            surface_sessions[surface] += 1
+            if cid in parent_map:
+                subagent_child_sessions += 1
+
+            # Count markdown artifacts in brain/<cid>/
+            brain_dir = fpath.parents[2]
+            try:
+                artifacts_created += sum(1 for p in brain_dir.glob("*.md") if p.is_file())
+            except Exception:
+                pass
+
+            # Session duration using active gaps <= 25 min so idle tabs don't inflate duration
+            if len(session_timestamps) >= 2:
+                session_timestamps.sort()
+                active_dur = 0
+                for a, b in zip(session_timestamps, session_timestamps[1:]):
+                    gap = (b - a).total_seconds()
+                    if 0 < gap <= 1500:
+                        active_dur += gap
+                total_active_secs += active_dur
+                if active_dur > longest_session_secs:
+                    longest_session_secs = active_dur
+
+    # Compute streaks
+    active_dates = sorted(dt.date.fromisoformat(d) for d in daily_events.keys())
+    active_days = len(active_dates)
+    longest_streak = 0
+    cur_streak = 0
+    prev_day: dt.date | None = None
+    for d in active_dates:
+        if prev_day is not None and (d - prev_day).days == 1:
+            cur_streak += 1
+        else:
+            cur_streak = 1
+        if cur_streak > longest_streak:
+            longest_streak = cur_streak
+        prev_day = d
+
+    # Peak hour
+    peak_hour = max(hourly_events.items(), key=lambda kv: kv[1])[0] if hourly_events else 14
+    total_weighted = sum(hourly_events.values()) or 1
+    after_hours_pct = round(100 * after_hours_events / total_weighted)
+    weekend_pct = round(100 * weekend_events / total_weighted)
+
+    # Top skill (combine SKILL.md reads + known slash commands; fallback to top tool)
+    top_skill_label = "run_command"
+    top_skill_sub = "TOP TOOL"
+    top_skill_count = 0
+    if skill_counts:
+        sk, cnt = skill_counts.most_common(1)[0]
+        top_skill_label = sk
+        top_skill_sub = f"TOP SKILL • {cnt} RUNS"
+        top_skill_count = cnt
+    elif slash_counts:
+        sc, cnt = slash_counts.most_common(1)[0]
+        top_skill_label = sc
+        top_skill_sub = f"TOP COMMAND • {cnt} RUNS"
+        top_skill_count = cnt
+    elif tool_counts:
+        tk, cnt = tool_counts.most_common(1)[0]
+        top_skill_label = tk
+        top_skill_sub = f"TOP TOOL • {cnt:,} CALLS"
+        top_skill_count = cnt
+
+    # Deterministic Archetype Selection (purely from local ratios)
+    cmd_calls = tool_counts["run_command"]
+    edit_calls = sum(tool_counts[t] for t in EDIT_TOOLS)
+    browser_calls = sum(tool_counts[t] for t in BROWSER_TOOLS) + sum(v for k, v in tool_counts.items() if "chrome" in k)
+    subagents_total = max(subagent_calls, subagent_child_sessions)
+
+    denom = max(total_tool_calls, 1)
+    cmd_ratio = cmd_calls / denom
+    edit_ratio = edit_calls / denom
+    browser_ratio = browser_calls / denom
+
+    if after_hours_pct >= 45:
+        archetype = "The Midnight Architect"
+        accent = "cyan"
+    elif subagents_total >= 40 or (subagents_total >= 15 and subagents_total / max(total_sessions, 1) >= 0.30):
+        archetype = "The Swarm Commander"
+        accent = "violet"
+    elif browser_calls >= 80 and browser_ratio >= 0.05:
+        archetype = "The Browser Whisperer"
+        accent = "cyan"
+    elif cmd_ratio >= 0.30:
+        archetype = "The Terminal Alchemist"
+        accent = "cyan"
+    elif edit_ratio >= 0.22:
+        archetype = "The Velocity Shipper"
+        accent = "amber"
+    else:
+        archetype = "The Zero-G Builder"
+        accent = "cyan"
+
+    # Surface split label
+    cli_n = surface_sessions["cli"]
+    desk_n = surface_sessions["desktop"] + surface_sessions["ide"]
+    if cli_n > 0 and desk_n > 0:
+        cli_pct = round(100 * cli_n / (cli_n + desk_n))
+        desk_pct = 100 - cli_pct
+        surface_badge = f"CLI {cli_pct}% • Desktop {desk_pct}%"
+    elif cli_n > 0:
+        surface_badge = "agy CLI"
+    elif desk_n > 0:
+        surface_badge = "Antigravity Desktop"
+    else:
+        surface_badge = "Local Orbit"
+
+    # Determine display year
+    if target_year is not None:
+        display_year = target_year
+    elif active_dates:
+        display_year = active_dates[-1].year
+    else:
+        display_year = dt.date.today().year
+
+    return {
+        "year": display_year,
+        "all_time": target_year is None,
+        "archetype": archetype,
+        "accent": accent,
+        "surface_badge": surface_badge,
+        "surface_sessions": dict(surface_sessions),
+        "total_sessions": total_sessions,
+        "total_prompts": total_prompts,
+        "total_thinking": total_thinking,
+        "total_tool_calls": total_tool_calls,
+        "command_calls": cmd_calls,
+        "edit_calls": edit_calls,
+        "lines_shaped": total_lines_shaped,
+        "unique_files": len(unique_files),
+        "subagents_run": subagents_total,
+        "artifacts_created": artifacts_created,
+        "active_days": active_days,
+        "longest_streak": longest_streak,
+        "longest_session_secs": int(longest_session_secs),
+        "total_active_secs": int(total_active_secs),
+        "peak_hour": peak_hour,
+        "after_hours_pct": after_hours_pct,
+        "weekend_pct": weekend_pct,
+        "top_skill_label": top_skill_label,
+        "top_skill_sub": top_skill_sub,
+        "top_skill_count": top_skill_count,
+        "daily_events": dict(daily_events),
+        "hourly_events": {str(h): hourly_events[h] for h in range(24)},
+        "top_tools": tool_counts.most_common(5),
+        "top_skills": skill_counts.most_common(5),
+    }
+
+
+def fmt_compact(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".rstrip("0").rstrip(".")
+    if n >= 10_000:
+        return f"{n / 1_000:.1f}K"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return f"{n:,}"
+
+
+def fmt_hour(h: int) -> str:
+    if h == 0:
+        return "12 AM"
+    if h < 12:
+        return f"{h} AM"
+    if h == 12:
+        return "12 PM"
+    return f"{h - 12} PM"
+
+
+def fmt_duration(secs: int) -> str:
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    hrs = mins // 60
+    rem = mins % 60
+    if hrs > 0:
+        return f"{hrs}h {rem}m"
+    return f"{mins}m"
+
+
+def build_heatmap_svg(year: int, daily_events: dict[str, int]) -> str:
+    # Build 53-column x 7-row contribution grid for `year` (Sunday-start like GitHub)
+    jan1 = dt.date(year, 1, 1)
+    dec31 = dt.date(year, 12, 31)
+    # Shift back to Sunday (weekday(): Mon=0..Sun=6 -> (weekday+1)%7 days since Sun)
+    start_sun = jan1 - dt.timedelta(days=(jan1.weekday() + 1) % 7)
+
+    vals = [v for k, v in daily_events.items() if k.startswith(f"{year}-") and v > 0]
+    max_val = max(vals) if vals else 1
+
+    # Teal -> Cyan -> Violet progression across the year (matching Variation 5)
+    cell = 13
+    gap = 4
+    step = cell + gap
+    cols = 53
+    width = cols * step - gap
+    height = 7 * step - gap + 22  # space for month labels
+
+    rects: list[str] = []
+    month_labels: list[str] = []
+    seen_months: set[int] = set()
+
+    for col in range(cols):
+        for row in range(7):
+            d = start_sun + dt.timedelta(days=col * 7 + row)
+            x = col * step
+            y = row * step
+            if d < jan1 or d > dec31:
+                continue
+
+            if d.month not in seen_months and d.day <= 7:
+                seen_months.add(d.month)
+                mname = calendar.month_abbr[d.month].upper()
+                month_labels.append(
+                    f'<text x="{x}" y="{7 * step + 14}" fill="#64748B" font-size="10" '
+                    f'font-weight="600" letter-spacing="0.06em" font-family="Inter, -apple-system, sans-serif">{mname}</text>'
+                )
+
+            count = daily_events.get(d.isoformat(), 0)
+            if count <= 0:
+                fill = "#171C28"
+                opacity = "1"
+            else:
+                # Log-scaled intensity so both medium and peak days glow cleanly
+                intensity = math.log1p(count) / math.log1p(max_val)
+                t = col / max(cols - 1, 1)  # 0 (Jan: teal) -> 0.5 (Jun: cyan) -> 1 (Dec: violet)
+                if t < 0.5:
+                    u = t * 2
+                    r = int(20 + (56 - 20) * u)
+                    g = int(184 + (189 - 184) * u)
+                    b = int(166 + (248 - 166) * u)
+                else:
+                    u = (t - 0.5) * 2
+                    r = int(56 + (168 - 56) * u)
+                    g = int(189 + (85 - 189) * u)
+                    b = int(248 + (247 - 248) * u)
+                fill = f"rgb({r},{g},{b})"
+                opacity = f"{0.28 + 0.72 * intensity:.2f}"
+
+            rects.append(
+                f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="3.2" '
+                f'fill="{fill}" fill-opacity="{opacity}" />'
+            )
+
+    return (
+        f'<svg viewBox="0 0 {width} {height}" width="100%" height="100%" '
+        f'preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">'
+        + "".join(rects)
+        + "".join(month_labels)
+        + "</svg>"
+    )
+
+
+def build_clock_svg(hourly_events: dict[str, int], peak_hour: int) -> str:
+    # 24-hour glowing radial ring (12 AM top, 6 AM right, 12 PM bottom, 6 PM left)
+    cx, cy = 110, 110
+    r_ring = 70
+    r_tick_in = 84
+    r_tick_out = 91
+    counts = [int(hourly_events.get(str(h), 0)) for h in range(24)]
+    max_c = max(counts) if any(counts) else 1
+
+    arcs: list[str] = []
+    ticks: list[str] = []
+
+    # Base faint track
+    arcs.append(
+        f'<circle cx="{cx}" cy="{cy}" r="{r_ring}" fill="none" '
+        f'stroke="rgba(148,163,184,0.12)" stroke-width="14" />'
+    )
+
+    for h in range(24):
+        # Hour 0 at -90 deg (top), clockwise 15 deg per hour
+        a0 = math.radians(-90 + h * 15 - 6.2)
+        a1 = math.radians(-90 + h * 15 + 6.2)
+        x0, y0 = cx + r_ring * math.cos(a0), cy + r_ring * math.sin(a0)
+        x1, y1 = cx + r_ring * math.cos(a1), cy + r_ring * math.sin(a1)
+
+        # Tick mark
+        at = math.radians(-90 + h * 15)
+        is_cardinal = h % 6 == 0
+        t_out = r_tick_out + (3 if is_cardinal else 0)
+        tx0, ty0 = cx + r_tick_in * math.cos(at), cy + r_tick_in * math.sin(at)
+        tx1, ty1 = cx + t_out * math.cos(at), cy + t_out * math.sin(at)
+        t_col = "rgba(148,163,184,0.55)" if is_cardinal else "rgba(148,163,184,0.22)"
+        ticks.append(
+            f'<line x1="{tx0:.1f}" y1="{ty0:.1f}" x2="{tx1:.1f}" y2="{ty1:.1f}" '
+            f'stroke="{t_col}" stroke-width="{2 if is_cardinal else 1.2}" stroke-linecap="round" />'
+        )
+
+        val = counts[h]
+        if val <= 0:
+            continue
+        norm = math.log1p(val) / math.log1p(max_c)
+        # Cyan for peak/late hours, indigo/violet for others
+        dist_peak = min(abs(h - peak_hour), 24 - abs(h - peak_hour))
+        if dist_peak <= 2:
+            stroke = "#22D3EE"
+            glow = ' filter="url(#cyanGlow)"' if dist_peak == 0 else ""
+            op = 0.55 + 0.45 * norm
+        else:
+            stroke = "#818CF8"
+            glow = ""
+            op = 0.18 + 0.62 * norm
+
+        arcs.append(
+            f'<path d="M {x0:.2f} {y0:.2f} A {r_ring} {r_ring} 0 0 1 {x1:.2f} {y1:.2f}" '
+            f'fill="none" stroke="{stroke}" stroke-opacity="{op:.2f}" '
+            f'stroke-width="{12 + 4 * norm:.1f}" stroke-linecap="round"{glow} />'
+        )
+
+    peak_txt = html.escape(fmt_hour(peak_hour))
+    return f'''<svg viewBox="0 0 220 220" width="184" height="184" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <filter id="cyanGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="4.5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+  {"".join(ticks)}
+  {"".join(arcs)}
+  <text x="{cx}" y="{cy + 6}" text-anchor="middle" fill="#F8FAFC" font-size="24" font-weight="700"
+        font-family="Inter, -apple-system, BlinkMacSystemFont, sans-serif">{peak_txt}</text>
+</svg>'''
+
+
+def render_html(data: dict[str, Any]) -> str:
+    year_str = "ALL-TIME" if data["all_time"] else str(data["year"])
+    title_year = "All-Time" if data["all_time"] else str(data["year"])
+    archetype = html.escape(data["archetype"])
+    surface_badge = html.escape(data["surface_badge"])
+
+    active_days = f'{data["active_days"]}'
+    streak = data["longest_streak"]
+    streak_label = f"{streak}-Day Longest Streak" if streak > 0 else "Just Liftoff"
+
+    sessions = data["total_sessions"]
+    prompts = data["total_prompts"]
+    tool_calls_fmt = fmt_compact(data["total_tool_calls"])
+    cmd_fmt = fmt_compact(data["command_calls"])
+    lines_fmt = fmt_compact(data["lines_shaped"])
+    files_fmt = f'{data["unique_files"]:,}'
+    subagents = data["subagents_run"]
+    peak_label = fmt_hour(data["peak_hour"])
+    orbit_hrs = fmt_duration(data["total_active_secs"])
+
+    top_skill_raw = data["top_skill_label"]
+    # Truncate gracefully if a skill name is very long
+    if len(top_skill_raw) > 16:
+        top_skill_display = html.escape(top_skill_raw[:15] + "…")
+    else:
+        top_skill_display = html.escape(top_skill_raw)
+    top_skill_sub = html.escape(data["top_skill_sub"])
+
+    # Pick the most interesting 4th hero pill dynamically from real local stats
+    if data["after_hours_pct"] >= 30:
+        trait_pill = f'{data["after_hours_pct"]}% After-Hours'
+    elif data["weekend_pct"] >= 35:
+        trait_pill = f'{data["weekend_pct"]}% Weekend Builder'
+    else:
+        trait_pill = f'{data["artifacts_created"]} Artifacts'
+
+    # Card 2: Exact files shaped (never undercounted by compact transcript truncation)
+    if data["unique_files"] > 0:
+        card2_val = fmt_compact(data["unique_files"])
+        card2_label = "FILES SHAPED"
+        card2_sub = f'{data["edit_calls"]:,} edits • {subagents} subagents'
+    else:
+        card2_val = str(subagents)
+        card2_label = "SUBAGENTS RUN"
+        card2_sub = f'{data["artifacts_created"]} artifacts • {prompts:,} prompts'
+
+    heatmap_svg = build_heatmap_svg(data["year"], data["daily_events"])
+    clock_svg = build_clock_svg(data["hourly_events"], data["peak_hour"])
+
+    return f'''<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1600, initial-scale=1.0" />
+<title>Antigravity Wrapped {title_year}</title>
+<style>
+  * {{
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }}
+  html, body {{
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background: #07090E;
+    color: #F8FAFC;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .canvas {{
+    position: relative;
+    width: 1600px;
+    height: 900px;
+    padding: 36px 40px 28px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    background:
+      radial-gradient(680px 380px at 18% 12%, rgba(34, 211, 238, 0.14), transparent 70%),
+      radial-gradient(560px 340px at 88% 14%, rgba(251, 191, 36, 0.10), transparent 70%),
+      radial-gradient(620px 380px at 52% 96%, rgba(139, 92, 246, 0.14), transparent 70%),
+      #07090E;
+  }}
+  .row {{
+    display: grid;
+    gap: 20px;
+  }}
+  .row-top {{
+    grid-template-columns: 1fr 370px;
+    height: 222px;
+  }}
+  .row-mid {{
+    grid-template-columns: 1fr 370px;
+    height: 356px;
+  }}
+  .row-bot {{
+    grid-template-columns: repeat(3, 1fr);
+    height: 202px;
+  }}
+  .card {{
+    position: relative;
+    border-radius: 24px;
+    background: linear-gradient(180deg, rgba(20, 25, 38, 0.82) 0%, rgba(13, 16, 25, 0.92) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.085);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.07),
+      0 20px 50px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+  }}
+  .card-cyan::before {{
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(420px 220px at 20% 0%, rgba(34, 211, 238, 0.14), transparent 72%);
+    pointer-events: none;
+  }}
+  .card-amber::before {{
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(320px 200px at 50% 0%, rgba(251, 191, 36, 0.13), transparent 72%);
+    pointer-events: none;
+  }}
+  .card-violet::before {{
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(380px 220px at 50% 100%, rgba(139, 92, 246, 0.16), transparent 72%);
+    pointer-events: none;
+  }}
+
+  /* Hero card */
+  .hero {{
+    display: flex;
+    align-items: center;
+    padding: 0 42px;
+    gap: 34px;
+  }}
+  .logo-wrap {{
+    flex: 0 0 124px;
+    height: 124px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }}
+  .hero-text {{
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }}
+  .hero-title {{
+    font-size: 58px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+    color: #F8FAFC;
+  }}
+  .hero-sub {{
+    font-size: 27px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: #67E8F9;
+  }}
+  .pill-row {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 4px;
+  }}
+  .pill {{
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #CBD5E1;
+  }}
+  .pill-accent {{
+    background: rgba(34, 211, 238, 0.10);
+    border-color: rgba(34, 211, 238, 0.25);
+    color: #A5F3FC;
+  }}
+
+  /* Active Days card */
+  .days-card {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 20px;
+  }}
+  .big-num {{
+    font-size: 72px;
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    line-height: 1;
+    color: #F8FAFC;
+    font-variant-numeric: tabular-nums;
+  }}
+  .kicker {{
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    color: #94A3B8;
+    text-transform: uppercase;
+  }}
+  .streak-pill {{
+    margin-top: 8px;
+    padding: 6px 16px;
+    border-radius: 999px;
+    font-size: 15px;
+    font-weight: 600;
+    background: rgba(251, 191, 36, 0.11);
+    border: 1px solid rgba(251, 191, 36, 0.25);
+    color: #FDE68A;
+  }}
+
+  /* Heatmap card */
+  .heatmap-card {{
+    display: flex;
+    flex-direction: column;
+    padding: 28px 34px 24px 34px;
+    gap: 18px;
+  }}
+  .card-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }}
+  .card-label {{
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: #94A3B8;
+    text-transform: uppercase;
+  }}
+  .card-meta {{
+    font-size: 15px;
+    font-weight: 500;
+    color: #64748B;
+    letter-spacing: 0.03em;
+  }}
+  .heatmap-wrap {{
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }}
+
+  /* Clock card */
+  .clock-card {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 24px;
+  }}
+  .clock-label {{
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: #CBD5E1;
+    text-transform: uppercase;
+  }}
+  .clock-sub {{
+    font-size: 14px;
+    color: #64748B;
+    margin-top: -10px;
+  }}
+
+  /* Bottom stat cards */
+  .stat-card {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 22px 24px;
+  }}
+  .stat-val {{
+    font-size: 62px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+    color: #F8FAFC;
+    font-variant-numeric: tabular-nums;
+  }}
+  .stat-val-skill {{
+    font-size: 46px;
+    font-family: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+    letter-spacing: -0.02em;
+    color: #FEF3C7;
+  }}
+  .stat-sub {{
+    font-size: 14px;
+    font-weight: 500;
+    color: #64748B;
+    margin-top: 2px;
+  }}
+
+  /* Footer */
+  .footer {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: #475569;
+    letter-spacing: 0.04em;
+  }}
+</style>
+</head>
+<body>
+  <div class="canvas">
+    <div class="row row-top">
+      <div class="card card-cyan hero">
+        <div class="logo-wrap">
+          <svg viewBox="0 0 120 120" width="118" height="118" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="orbGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#22D3EE" />
+                <stop offset="55%" stop-color="#60A5FA" />
+                <stop offset="100%" stop-color="#A855F7" />
+              </linearGradient>
+              <filter id="logoGlow" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="4" result="b" />
+                <feMerge>
+                  <feMergeNode in="b" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+            <circle cx="60" cy="60" r="34" fill="none" stroke="url(#orbGrad)" stroke-width="5.5" filter="url(#logoGlow)" />
+            <ellipse cx="60" cy="60" rx="52" ry="18" transform="rotate(-34 60 60)"
+                     fill="none" stroke="url(#orbGrad)" stroke-width="4.5" stroke-linecap="round" filter="url(#logoGlow)" />
+            <circle cx="94" cy="36" r="4.5" fill="#67E8F9" />
+          </svg>
+        </div>
+        <div class="hero-text">
+          <div class="hero-title">Antigravity Wrapped {title_year}</div>
+          <div class="hero-sub">{archetype}</div>
+          <div class="pill-row">
+            <span class="pill pill-accent">{surface_badge}</span>
+            <span class="pill">{sessions:,} Sessions</span>
+            <span class="pill">{orbit_hrs} Active Orbit</span>
+            <span class="pill">{trait_pill}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card card-amber days-card">
+        <div class="big-num">{active_days}</div>
+        <div class="kicker">ACTIVE DAYS</div>
+        <div class="streak-pill">{streak_label}</div>
+      </div>
+    </div>
+
+    <div class="row row-mid">
+      <div class="card heatmap-card">
+        <div class="card-header">
+          <div class="card-label">ORBIT ACTIVITY {year_str}</div>
+          <div class="card-meta">{prompts:,} Prompts • {data["total_thinking"]:,} Thinking Turns</div>
+        </div>
+        <div class="heatmap-wrap">
+          {heatmap_svg}
+        </div>
+      </div>
+
+      <div class="card card-violet clock-card">
+        {clock_svg}
+        <div class="clock-label">PEAK FLOW: {peak_label}</div>
+        <div class="clock-sub">Longest Orbit: {fmt_duration(data["longest_session_secs"])}</div>
+      </div>
+    </div>
+
+    <div class="row row-bot">
+      <div class="card card-cyan stat-card">
+        <div class="stat-val">{tool_calls_fmt}</div>
+        <div class="kicker">TOOL CALLS</div>
+        <div class="stat-sub">{cmd_fmt} commands • {data["edit_calls"]:,} edits</div>
+      </div>
+
+      <div class="card card-violet stat-card">
+        <div class="stat-val">{card2_val}</div>
+        <div class="kicker">{card2_label}</div>
+        <div class="stat-sub">{card2_sub}</div>
+      </div>
+
+      <div class="card card-amber stat-card">
+        <div class="stat-val stat-val-skill">{top_skill_display}</div>
+        <div class="kicker">{top_skill_sub}</div>
+        <div class="stat-sub">100% Local • Zero Telemetry</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>#AntigravityWrapped</span>
+      <span>Generated locally with /wrapped • Desktop + agy CLI</span>
+    </div>
+  </div>
+</body>
+</html>
+'''
+
+
+def find_chromium() -> str | None:
+    candidates: list[str] = []
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ])
+    elif sys_name == "Windows":
+        for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(env)
+            if base:
+                candidates.extend([
+                    os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"),
+                    os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+                    os.path.join(base, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                ])
+
+    for bin_name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "msedge"):
+        found = shutil.which(bin_name)
+        if found:
+            candidates.append(found)
+
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def render_png(html_content: str, output_png: Path) -> bool:
+    chrome = find_chromium()
+    if not chrome:
+        return False
+
+    output_png.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".html", delete=False, encoding="utf-8") as tmp:
+        tmp.write(html_content)
+        tmp_path = Path(tmp.name)
+
+    try:
+        cmd = [
+            chrome,
+            "--headless=new",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--no-sandbox",
+            "--force-device-scale-factor=2",
+            "--window-size=1600,900",
+            f"--screenshot={output_png.resolve()}",
+            tmp_path.as_uri(),
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        return res.returncode == 0 and output_png.exists() and output_png.stat().st_size > 0
+    finally:
+        try:
+            tmp_path.unlink()
+        except Exception:
+            pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate a local, deterministic Antigravity Wrapped PNG.")
+    parser.add_argument(
+        "--year",
+        default=str(dt.date.today().year),
+        help="Target year (e.g. 2026) or 'all' for all-time (default: current year).",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Output PNG path (default: ./antigravity-wrapped-<year>.png).",
+    )
+    parser.add_argument("--json", action="store_true", help="Print computed telemetry JSON to stdout.")
+    parser.add_argument("--html-only", action="store_true", help="Write HTML file instead of rendering PNG.")
+    args = parser.parse_args()
+
+    target_year = None if str(args.year).lower() == "all" else int(args.year)
+    data = collect_data(default_roots(), target_year)
+
+    if args.json:
+        print(json.dumps(data, indent=2))
+
+    suffix = "all-time" if target_year is None else str(data["year"])
+    out_path = Path(args.output) if args.output else Path.cwd() / f"antigravity-wrapped-{suffix}.png"
+    html_content = render_html(data)
+
+    if args.html_only:
+        html_out = out_path.with_suffix(".html")
+        html_out.parent.mkdir(parents=True, exist_ok=True)
+        html_out.write_text(html_content, encoding="utf-8")
+        print(f"HTML written to: {html_out.resolve()}")
+        return 0
+
+    ok = render_png(html_content, out_path)
+    if ok:
+        print(f"PNG written to: {out_path.resolve()}")
+        return 0
+    else:
+        html_out = out_path.with_suffix(".html")
+        html_out.parent.mkdir(parents=True, exist_ok=True)
+        html_out.write_text(html_content, encoding="utf-8")
+        print(
+            f"No Chrome/Chromium binary found for headless PNG export. "
+            f"Saved interactive HTML instead: {html_out.resolve()}",
+            file=sys.stderr,
+        )
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
